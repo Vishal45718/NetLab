@@ -1,0 +1,27 @@
+build*/
+__pycache__/
+*.pcap
+
+# Build artifacts
+build/
+cmake-build-*/
+
+# CMake generated files
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+CTestTestfile.cmake
+
+# Compiled files
+*.o
+*.a
+*.so
+*.out
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store

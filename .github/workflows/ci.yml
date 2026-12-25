@@ -1,0 +1,14 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        sanitize: [OFF, ON]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y cmake g++ libgtest-dev python3
+      - run: cmake -S . -B build -DNETLAB_SANITIZE=${{ matrix.sanitize }}
+      - run: cmake --build build -j
+      - run: ctest --test-dir build --output-on-failure
