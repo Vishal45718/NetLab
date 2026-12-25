@@ -48,6 +48,8 @@ add_executable(netlab-chat-server apps/tcp/server_main.cpp)
 target_link_libraries(netlab-chat-server PRIVATE netlab_chat)
 add_executable(netlab-chat-client apps/tcp/client_main.cpp)
 target_link_libraries(netlab-chat-client PRIVATE netlab_core)
+add_executable(netlab-tcp-echo-server apps/tcp/tcp_echo_server_main.cpp)
+target_link_libraries(netlab-tcp-echo-server PRIVATE netlab_core)
 
 add_executable(netlab-udp-echo-server apps/udp/udp_echo_server_main.cpp)
 target_link_libraries(netlab-udp-echo-server PRIVATE netlab_core)

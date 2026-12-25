@@ -86,7 +86,9 @@ curl http://127.0.0.1:8080/proxy/metrics
 ## Benchmarks
 - `python3 benchmarks/chat_bench.py --port 8080 --clients 50 --messages 500`
 - `python3 benchmarks/proxy_bench.py --bin-dir build --count 300 --warmup 30 --runs 3 --workers 8`
-- `python3 benchmarks/udp_vs_tcp_bench.py --bin-dir build --count 500 --size 64`
+- `python3 benchmarks/udp_vs_tcp_bench.py --bin-dir build --count 500 --size 64 --warmup 50 --runs 3`
+  - Compares two equivalent C++ echo servers (`netlab-udp-echo-server` vs `netlab-tcp-echo-server`).
+  - TCP connection setup (3-way handshake) is measured and reported separately from steady-state message RTT and throughput.
 
 ## Known Limitations
 - **No TLS/Authentication:** All servers use plaintext TCP/UDP and bind to loopback by default; use `--host 0.0.0.0` only on trusted networks.
