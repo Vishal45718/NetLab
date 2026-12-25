@@ -12,6 +12,22 @@
 #include <vector>
 
 namespace netlab {
+namespace {
+
+constexpr std::size_t kMaxUdpClients = 256;
+constexpr std::size_t kMaxUdpNameLen = 32;
+
+std::string sanitizeName(const std::string& raw) {
+    std::string out;
+    out.reserve(std::min(raw.size(), kMaxUdpNameLen));
+    for (unsigned char c : raw) {
+        if (out.size() >= kMaxUdpNameLen) break;
+        if (c >= 0x20 && c < 0x7F) out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+}  // namespace
 
 UdpChatServer::UdpChatServer(std::uint16_t port, std::chrono::milliseconds clientTimeout, const std::string& host)
     : sock_(bindUdp(host, port)), clientTimeout_(clientTimeout) {}
@@ -37,6 +53,10 @@ void UdpChatServer::handleDatagram(const std::string& payload, const sockaddr_in
     auto it = clients_.find(key);
     const bool isNew = (it == clients_.end());
     if (isNew) {
+        if (clients_.size() >= kMaxUdpClients) {
+            sendTo(peer, "ERR server full");
+            return;
+        }
         it = clients_.emplace(key, UdpClientInfo{peer, key, now}).first;
     } else {
         it->second.lastSeen = now;
@@ -55,7 +75,8 @@ void UdpChatServer::handleDatagram(const std::string& payload, const sockaddr_in
     }
 
     if (payload.rfind("JOIN ", 0) == 0 && payload.size() > 5) {
-        it->second.name = payload.substr(5);
+        const std::string clean = sanitizeName(payload.substr(5));
+        if (!clean.empty()) it->second.name = clean;
         if (isNew) {
             broadcast("* " + it->second.name + " joined", key);
         }

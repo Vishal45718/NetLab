@@ -64,6 +64,14 @@ class ProxyIntegrationTests(unittest.TestCase):
             for _ in range(4):
                 with OPENER.open(f"http://127.0.0.1:{proxy_port}/api/health", timeout=3) as r:
                     self.assertEqual(r.status, 200)
+
+            # 3. Kill remaining backends -> proxy should return 502 Bad Gateway
+            for b in backends[1:]:
+                b.terminate()
+                b.wait(timeout=5)
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                OPENER.open(f"http://127.0.0.1:{proxy_port}/api/health", timeout=3)
+            self.assertEqual(ctx.exception.code, 502)
         finally:
             proxy.terminate()
             proxy.wait(timeout=5)

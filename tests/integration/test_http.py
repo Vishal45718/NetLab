@@ -93,6 +93,30 @@ class HttpIntegrationTests(unittest.TestCase):
             statuses = list(pool.map(fetch, range(16)))
         self.assertEqual(statuses, [200] * 16)
 
+    def test_malformed_and_conflicting_headers_and_json_escape(self) -> None:
+        # Conflicting Transfer-Encoding + Content-Length -> 400 Bad Request
+        with socket.create_connection(("127.0.0.1", self.port), timeout=2) as s:
+            s.sendall(
+                b"POST /api/echo HTTP/1.1\r\n"
+                b"Host: localhost\r\n"
+                b"Content-Length: 5\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+                b"hello"
+            )
+            resp = s.recv(4096).decode()
+            self.assertTrue(resp.startswith("HTTP/1.1 400"))
+
+        # JSON escaping in /api/echo
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/echo",
+            data=b'hello "world"\\test',
+            method="POST",
+        )
+        with OPENER.open(req, timeout=3) as r:
+            self.assertEqual(r.status, 200)
+            payload = json.loads(r.read().decode())
+            self.assertEqual(payload["echo"], 'hello "world"\\test')
+
 
 if __name__ == "__main__":
     unittest.main()

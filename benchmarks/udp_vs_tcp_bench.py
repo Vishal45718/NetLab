@@ -28,7 +28,7 @@ def percentile(sorted_vals: list[float], pct: float) -> float:
     return sorted_vals[idx]
 
 
-def bench_udp_echo(bin_dir: Path, count: int, payload_size: int) -> dict[str, float]:
+def bench_udp_echo(bin_dir: Path, count: int, payload_size: int, warmup: int = 50) -> dict[str, float]:
     port = free_port(socket.SOCK_DGRAM)
     proc = subprocess.Popen(
         [str(bin_dir / "netlab-udp-echo-server"), str(port), "127.0.0.1"],
@@ -42,6 +42,12 @@ def bench_udp_echo(bin_dir: Path, count: int, payload_size: int) -> dict[str, fl
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli:
             cli.settimeout(1.0)
+            for _ in range(warmup):
+                cli.sendto(payload, ("127.0.0.1", port))
+                try:
+                    cli.recvfrom(4096)
+                except TimeoutError:
+                    pass
             t_start = time.perf_counter()
             for _ in range(count):
                 t0 = time.perf_counter()
@@ -71,7 +77,7 @@ def bench_udp_echo(bin_dir: Path, count: int, payload_size: int) -> dict[str, fl
     }
 
 
-def bench_tcp_echo(count: int, payload_size: int) -> dict[str, float]:
+def bench_tcp_echo(count: int, payload_size: int, warmup: int = 50) -> dict[str, float]:
     """Lightweight TCP echo benchmark over loopback for direct comparison."""
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -97,6 +103,14 @@ def bench_tcp_echo(count: int, payload_size: int) -> dict[str, float]:
     rtts_ms: list[float] = []
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as cli:
         cli.connect(("127.0.0.1", port))
+        for _ in range(warmup):
+            cli.sendall(payload)
+            recvd = 0
+            while recvd < payload_size:
+                chunk = cli.recv(payload_size - recvd)
+                if not chunk:
+                    break
+                recvd += len(chunk)
         t_start = time.perf_counter()
         for _ in range(count):
             t0 = time.perf_counter()
@@ -131,19 +145,27 @@ def main() -> None:
     parser.add_argument("--bin-dir", default=os.environ.get("NETLAB_BIN", "build"))
     parser.add_argument("--count", type=int, default=500)
     parser.add_argument("--size", type=int, default=64)
+    parser.add_argument("--warmup", type=int, default=50)
+    parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
 
     bin_dir = Path(args.bin_dir)
-    udp = bench_udp_echo(bin_dir, args.count, args.size)
-    tcp = bench_tcp_echo(args.count, args.size)
+    udp_runs = [bench_udp_echo(bin_dir, args.count, args.size, args.warmup) for _ in range(args.runs)]
+    tcp_runs = [bench_tcp_echo(args.count, args.size, args.warmup) for _ in range(args.runs)]
 
-    print(f"Benchmark ({args.count} messages, {args.size} bytes):")
-    for name, res in [("UDP", udp), ("TCP", tcp)]:
+    import platform
+    print(f"Environment: {platform.platform()}, CPUs={os.cpu_count()}")
+    print(f"Benchmark ({args.count} msgs x {args.runs} runs, warmup={args.warmup}, {args.size} bytes):")
+    for name, runs in [("UDP (C++ server)", udp_runs), ("TCP (Python baseline)", tcp_runs)]:
+        tputs = [r["throughput_msg_s"] for r in runs]
+        avgs = [r["avg_ms"] for r in runs]
+        t_std = statistics.stdev(tputs) if len(tputs) > 1 else 0.0
+        last = runs[-1]
         print(
-            f"  {name}: sent={res['sent']} recv={res['received']} loss={res['loss_pct']:.2f}% "
-            f"throughput={res['throughput_msg_s']:.0f} msg/s "
-            f"avg={res['avg_ms']:.3f}ms p50={res['p50_ms']:.3f}ms "
-            f"p95={res['p95_ms']:.3f}ms p99={res['p99_ms']:.3f}ms"
+            f"  {name}: recv={last['received']}/{last['sent']} loss={last['loss_pct']:.2f}% "
+            f"throughput={statistics.mean(tputs):.0f}±{t_std:.0f} msg/s "
+            f"avg={statistics.mean(avgs):.3f}ms p50={last['p50_ms']:.3f}ms "
+            f"p95={last['p95_ms']:.3f}ms p99={last['p99_ms']:.3f}ms"
         )
 
 

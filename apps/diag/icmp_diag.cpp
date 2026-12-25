@@ -86,31 +86,42 @@ PingStats runPing(const std::string& host, int count, int timeoutMs) {
         }
         ++stats.transmitted;
 
-        pollfd pfd{sock.fd(), POLLIN, 0};
-        const int ready = ::poll(&pfd, 1, timeoutMs);
-        if (ready > 0) {
+        const auto deadline = t0 + std::chrono::milliseconds(timeoutMs);
+        bool gotReply = false;
+        while (true) {
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+            if (remaining <= 0) break;
+            pollfd pfd{sock.fd(), POLLIN, 0};
+            const int ready = ::poll(&pfd, 1, static_cast<int>(remaining));
+            if (ready <= 0) break;
             sockaddr_in from{};
             socklen_t fromLen = sizeof(from);
             const ssize_t n = ::recvfrom(sock.fd(), rxBuf.data(), rxBuf.size(), 0,
                                          reinterpret_cast<sockaddr*>(&from), &fromLen);
             if (n >= static_cast<ssize_t>(sizeof(iphdr) + sizeof(icmphdr))) {
                 const auto* ip = reinterpret_cast<const iphdr*>(rxBuf.data());
+                if (ip->ihl < 5) continue;
                 const std::size_t ipLen = static_cast<std::size_t>(ip->ihl) * 4;
                 if (n >= static_cast<ssize_t>(ipLen + sizeof(icmphdr))) {
                     const auto* icmp = reinterpret_cast<const icmphdr*>(rxBuf.data() + ipLen);
-                    if (icmp->type == ICMP_ECHOREPLY && ntohs(icmp->un.echo.id) == pid) {
+                    if (icmp->type == ICMP_ECHOREPLY && ntohs(icmp->un.echo.id) == pid &&
+                        ntohs(icmp->un.echo.sequence) == static_cast<std::uint16_t>(seq)) {
                         const double rtt =
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                         rtts.push_back(rtt);
                         ++stats.received;
+                        gotReply = true;
                         std::cout << n - static_cast<ssize_t>(ipLen) << " bytes from " << stats.targetIp
                                   << ": icmp_seq=" << ntohs(icmp->un.echo.sequence)
                                   << " ttl=" << static_cast<int>(ip->ttl)
                                   << " time=" << rtt << " ms\n";
+                        break;
                     }
                 }
             }
-        } else {
+        }
+        if (!gotReply) {
             std::cout << "Request timeout for icmp_seq " << seq << "\n";
         }
     }
@@ -141,8 +152,11 @@ std::vector<TraceHop> runTrace(const std::string& host, int maxHops, int timeout
 
         const auto pkt = buildEchoRequest(pid, static_cast<std::uint16_t>(ttl));
         const auto t0 = std::chrono::steady_clock::now();
-        ::sendto(sock.fd(), pkt.data(), pkt.size(), 0,
-                 reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+        const ssize_t sent = ::sendto(sock.fd(), pkt.data(), pkt.size(), 0,
+                                      reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+        if (sent < 0) {
+            throw std::runtime_error(std::string("ICMP sendto failed: ") + std::strerror(errno));
+        }
 
         TraceHop hop;
         hop.ttl = ttl;
@@ -156,17 +170,23 @@ std::vector<TraceHop> runTrace(const std::string& host, int maxHops, int timeout
                                          reinterpret_cast<sockaddr*>(&from), &fromLen);
             if (n >= static_cast<ssize_t>(sizeof(iphdr) + sizeof(icmphdr))) {
                 const auto* ip = reinterpret_cast<const iphdr*>(rxBuf.data());
-                const std::size_t ipLen = static_cast<std::size_t>(ip->ihl) * 4;
-                if (n >= static_cast<ssize_t>(ipLen + sizeof(icmphdr))) {
-                    const auto* icmp = reinterpret_cast<const icmphdr*>(rxBuf.data() + ipLen);
-                    char routerBuf[INET_ADDRSTRLEN]{};
-                    inet_ntop(AF_INET, &from.sin_addr, routerBuf, sizeof(routerBuf));
-                    hop.responded = true;
-                    hop.routerIp = routerBuf;
-                    hop.rttMs =
-                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                    if (icmp->type == ICMP_ECHOREPLY) hop.reachedDestination = true;
-                    else if (icmp->type == ICMP_DEST_UNREACH) hop.unreachable = true;
+                if (ip->ihl >= 5) {
+                    const std::size_t ipLen = static_cast<std::size_t>(ip->ihl) * 4;
+                    if (n >= static_cast<ssize_t>(ipLen + sizeof(icmphdr))) {
+                        const auto* icmp = reinterpret_cast<const icmphdr*>(rxBuf.data() + ipLen);
+                        if (icmp->type == ICMP_ECHOREPLY && ntohs(icmp->un.echo.id) != pid) {
+                            hops.push_back(hop);
+                            continue;
+                        }
+                        char routerBuf[INET_ADDRSTRLEN]{};
+                        inet_ntop(AF_INET, &from.sin_addr, routerBuf, sizeof(routerBuf));
+                        hop.responded = true;
+                        hop.routerIp = routerBuf;
+                        hop.rttMs =
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                        if (icmp->type == ICMP_ECHOREPLY) hop.reachedDestination = true;
+                        else if (icmp->type == ICMP_DEST_UNREACH) hop.unreachable = true;
+                    }
                 }
             }
         }

@@ -2,12 +2,19 @@
 
 #include <algorithm>
 #include <deque>
+#include <stdexcept>
 
 namespace netlab::rftp {
 namespace {
 
 std::vector<std::vector<std::uint8_t>> chunkData(const std::vector<std::uint8_t>& data,
                                                  std::size_t chunkSize) {
+    if (chunkSize == 0) {
+        throw std::invalid_argument("RFTP chunkSize must be greater than 0");
+    }
+    if (chunkSize > 1400) {
+        throw std::invalid_argument("RFTP chunkSize exceeds 1400 bytes");
+    }
     std::vector<std::vector<std::uint8_t>> chunks;
     if (data.empty()) {
         chunks.emplace_back();
@@ -70,8 +77,13 @@ TransferStats transferStopAndWait(const std::vector<std::uint8_t>& data,
     std::uint32_t expectedSeq = 0;
 
     TransferStats stats;
+    constexpr std::size_t kMaxRetriesPerPacket = 1000;
     for (std::uint32_t seq = 0; seq < chunks.size(); ++seq) {
+        std::size_t attempts = 0;
         while (true) {
+            if (++attempts > kMaxRetriesPerPacket) {
+                throw std::runtime_error("RFTP Stop-and-Wait exceeded max retransmissions");
+            }
             RftpPacket pkt{PacketType::Data, seq, static_cast<std::uint16_t>(chunks[seq].size()), 0, chunks[seq]};
             channel.send(serializePacket(pkt));
             ++stats.packetsSent;
@@ -113,6 +125,8 @@ TransferStats transferGoBackN(const std::vector<std::uint8_t>& data,
     constexpr std::size_t kMaxWindow = 16;
 
     TransferStats stats;
+    constexpr std::size_t kMaxStalledRounds = 1000;
+    std::size_t stalledRounds = 0;
     while (base < chunks.size()) {
         const std::uint32_t windowEnd =
             static_cast<std::uint32_t>(std::min<std::size_t>(chunks.size(), base + cwnd));
@@ -136,11 +150,17 @@ TransferStats transferGoBackN(const std::vector<std::uint8_t>& data,
         if (base < windowEnd) {
             // Loss or reordering occurred -> Go-Back-N retransmission from `base`
             ++stats.retransmissions;
+            if (base == prevBase && ++stalledRounds > kMaxStalledRounds) {
+                throw std::runtime_error("RFTP Go-Back-N exceeded max stalled rounds");
+            }
             if (enableAimd) {
                 cwnd = std::max<std::size_t>(1, cwnd / 2);  // Multiplicative Decrease
             }
         } else if (base > prevBase && enableAimd) {
+            stalledRounds = 0;
             cwnd = std::min(kMaxWindow, cwnd + 1);  // Additive Increase
+        } else if (base > prevBase) {
+            stalledRounds = 0;
         }
     }
 

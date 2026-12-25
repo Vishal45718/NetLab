@@ -380,3 +380,86 @@ TEST(ReverseProxyUnit, RoundRobinAndAllUnhealthy) {
     EXPECT_EQ(proxy.selectNextHealthyBackend(), 0);
     EXPECT_NE(proxy.metricsJson().find("\"backends\":"), std::string::npos);
 }
+
+TEST(DiagEdgeCases, SubnetZeroThirtyOneThirtyTwo) {
+    const auto s0 = netlab::diag::calculateSubnet("0.0.0.0/0");
+    EXPECT_EQ(s0.maskStr(), "0.0.0.0");
+    EXPECT_EQ(s0.networkStr(), "0.0.0.0");
+    EXPECT_EQ(s0.broadcastStr(), "255.255.255.255");
+    EXPECT_EQ(s0.totalAddresses, 4294967296ULL);
+
+    const auto s31 = netlab::diag::calculateSubnet("10.0.0.1/31");
+    EXPECT_EQ(s31.usableHosts, 2ULL);
+    EXPECT_EQ(s31.firstHostStr(), "10.0.0.0");
+    EXPECT_EQ(s31.lastHostStr(), "10.0.0.1");
+
+    const auto s32 = netlab::diag::calculateSubnet("192.168.1.42/32");
+    EXPECT_EQ(s32.usableHosts, 1ULL);
+    EXPECT_EQ(s32.firstHostStr(), "192.168.1.42");
+    EXPECT_EQ(s32.lastHostStr(), "192.168.1.42");
+
+    EXPECT_THROW(netlab::diag::calculateSubnet("192.168.1.1/33"), std::runtime_error);
+    EXPECT_THROW(netlab::diag::calculateSubnet("not-an-ip/24"), std::runtime_error);
+    EXPECT_THROW(netlab::diag::calculateSubnet("192.168.1.1"), std::runtime_error);
+}
+
+TEST(DiagEdgeCases, IcmpInternetChecksumVerify) {
+    std::vector<std::uint8_t> buf{0x08, 0x00, 0x00, 0x00, 0x12, 0x34, 0x00, 0x01, 'a'};
+    const std::uint16_t csum = netlab::diag::internetChecksum(buf.data(), buf.size());
+    buf[2] = static_cast<std::uint8_t>(csum & 0xFF);
+    buf[3] = static_cast<std::uint8_t>((csum >> 8) & 0xFF);
+    EXPECT_EQ(netlab::diag::internetChecksum(buf.data(), buf.size()), 0);
+}
+
+TEST(DnsPacketHardening, RejectsTxIdMismatchAndQueryFlagAndTruncatedRdata) {
+    std::vector<std::uint8_t> queryFlag{
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    EXPECT_THROW(netlab::dns::parseDnsResponse(queryFlag, 0x1234), std::runtime_error);
+    EXPECT_THROW(netlab::dns::parseDnsResponse(queryFlag, 0x9999), std::runtime_error);
+
+    // Valid response header with 1 answer whose RDLENGTH claims 4 bytes but only 2 remain
+    std::vector<std::uint8_t> truncRdata{
+        0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x01, 'a', 0x00,        // name: "a"
+        0x00, 0x01,             // type: A
+        0x00, 0x01,             // class: IN
+        0x00, 0x00, 0x00, 0x3C, // TTL: 60
+        0x00, 0x04,             // RDLENGTH: 4
+        127, 0                  // only 2 bytes present
+    };
+    EXPECT_THROW(netlab::dns::parseDnsResponse(truncRdata, 0x1234), std::runtime_error);
+}
+
+TEST(RftpPacketHardening, GuardsZeroChunkSizeAndInfiniteLoss) {
+    std::vector<std::uint8_t> data{1, 2, 3, 4};
+    EXPECT_THROW(netlab::rftp::transferStopAndWait(data, 0, {}), std::invalid_argument);
+    EXPECT_THROW(netlab::rftp::transferGoBackN(data, 0, 4, true, {}), std::invalid_argument);
+
+    const netlab::rftp::FaultProfile totalLoss{1, 0, 0};
+    EXPECT_THROW(netlab::rftp::transferStopAndWait(data, 4, totalLoss), std::runtime_error);
+    EXPECT_THROW(netlab::rftp::transferGoBackN(data, 4, 2, true, totalLoss), std::runtime_error);
+}
+
+#include "http_server.hpp"
+
+TEST(HttpServerHardening, EchoEscapesJsonCharacters) {
+    netlab::http::HttpServer server(0, "apps/http/www", "127.0.0.1");
+    netlab::http::HttpRequest req;
+    req.method = "POST";
+    req.target = "/api/echo";
+    req.version = "HTTP/1.1";
+    req.body = "hi \"quoted\"\\path\n";
+    const auto resp = server.routeRequest(req);
+    EXPECT_EQ(resp.statusCode, 200);
+    EXPECT_EQ(resp.body, R"({"echo":"hi \"quoted\"\\path\n"})");
+}
+
+TEST(ReverseProxyUnit, AllUnhealthyReturnsMinusOne) {
+    std::vector<netlab::proxy::BackendEndpoint> backends{
+        {"127.0.0.1", 9101, false, 0, 0},
+        {"127.0.0.1", 9102, false, 0, 0},
+    };
+    netlab::proxy::ReverseProxy proxy(0, backends, 500, "127.0.0.1");
+    EXPECT_EQ(proxy.selectNextHealthyBackend(), -1);
+}
