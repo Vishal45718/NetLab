@@ -75,13 +75,26 @@ ParseResult parseHttpRequest(const std::string& buffer) {
         if (colon == std::string::npos || colon == 0) {
             return {ParseStatus::BadRequest, {}, 0};
         }
-        req.headers[toLower(line.substr(0, colon))] = trim(line.substr(colon + 1));
+        const std::string key = toLower(line.substr(0, colon));
+        const std::string val = trim(line.substr(colon + 1));
+        if (key == "content-length") {
+            const auto existing = req.headers.find(key);
+            if (existing != req.headers.end() && existing->second != val) {
+                return {ParseStatus::BadRequest, {}, 0};
+            }
+        }
+        req.headers[key] = val;
         if (next == std::string::npos) break;
         pos = next + 2;
     }
 
     std::size_t contentLength = 0;
     const std::string clHeader = req.header("content-length");
+    const std::string teHeader = req.header("transfer-encoding");
+    if (!teHeader.empty()) {
+        // Conflicting Content-Length + Transfer-Encoding or unsupported chunked encoding
+        return {ParseStatus::BadRequest, {}, 0};
+    }
     if (!clHeader.empty()) {
         if (!parseContentLength(clHeader, contentLength)) {
             return {ParseStatus::BadRequest, {}, 0};

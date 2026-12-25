@@ -57,7 +57,9 @@ def run_load(proxy_port: int, count: int, workers: int) -> tuple[float, list[flo
 def main() -> None:
     parser = argparse.ArgumentParser(description="NetLab Reverse Proxy benchmark")
     parser.add_argument("--bin-dir", default=os.environ.get("NETLAB_BIN", "build"))
-    parser.add_argument("--count", type=int, default=150)
+    parser.add_argument("--count", type=int, default=300)
+    parser.add_argument("--warmup", type=int, default=30)
+    parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--workers", type=int, default=8)
     args = parser.parse_args()
 
@@ -81,13 +83,20 @@ def main() -> None:
     )
     try:
         time.sleep(0.35)
-        rps, lats, errs = run_load(proxy_port, args.count, args.workers)
+        if args.warmup > 0:
+            run_load(proxy_port, args.warmup, args.workers)
+        rps_runs = []
+        for _ in range(args.runs):
+            rps, lats, errs = run_load(proxy_port, args.count, args.workers)
+            rps_runs.append(rps)
+        rps = statistics.mean(rps_runs)
+        rps_std = statistics.stdev(rps_runs) if len(rps_runs) > 1 else 0.0
         with OPENER.open(f"http://127.0.0.1:{proxy_port}/proxy/metrics", timeout=3) as r:
             m1 = json.loads(r.read().decode())
 
         print(
-            f"3-Backend Healthy ({args.count} reqs, {args.workers} workers): "
-            f"RPS={rps:.1f} errs={errs} avg={statistics.mean(lats):.2f}ms "
+            f"3-Backend Healthy ({args.count} reqs x {args.runs} runs, {args.workers} workers, warmup={args.warmup}): "
+            f"RPS={rps:.1f}±{rps_std:.1f} errs={errs} avg={statistics.mean(lats):.2f}ms "
             f"p95={percentile(lats, 95):.2f}ms p99={percentile(lats, 99):.2f}ms"
         )
         print("  Distribution:", [b["requests"] for b in m1["backends"]])

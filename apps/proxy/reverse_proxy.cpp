@@ -8,14 +8,49 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <sstream>
 #include <thread>
 
 namespace netlab::proxy {
 namespace {
+
+constexpr std::size_t kWorkerThreads = 8;
+constexpr std::size_t kMaxQueuedConns = 128;
+constexpr std::size_t kMaxProxyResponseBytes = 4 * 1024 * 1024;
+
+bool extractResponseContentLength(const std::string& raw, std::size_t headerEnd, std::size_t& outLen) {
+    const std::string headers = raw.substr(0, headerEnd);
+    std::size_t pos = 0;
+    while (pos < headers.size()) {
+        const std::size_t next = headers.find("\r\n", pos);
+        const std::string line = (next == std::string::npos) ? headers.substr(pos) : headers.substr(pos, next - pos);
+        const std::size_t colon = line.find(':');
+        if (colon != std::string::npos) {
+            std::string name = line.substr(0, colon);
+            std::transform(name.begin(), name.end(), name.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (name == "content-length") {
+                std::string val = line.substr(colon + 1);
+                std::size_t s = 0;
+                while (s < val.size() && (val[s] == ' ' || val[s] == '\t')) ++s;
+                std::size_t e = val.size();
+                while (e > s && (val[e - 1] == ' ' || val[e - 1] == '\t')) --e;
+                const char* endPtr = val.data() + e;
+                const auto [ptr, ec] = std::from_chars(val.data() + s, endPtr, outLen);
+                return ec == std::errc() && ptr == endPtr;
+            }
+        }
+        if (next == std::string::npos) break;
+        pos = next + 2;
+    }
+    return false;
+}
 
 Socket connectWithTimeout(const std::string& host, std::uint16_t port, int timeoutMs) {
     const sockaddr_in addr = resolveIpv4(host, port);
@@ -59,6 +94,10 @@ ReverseProxy::ReverseProxy(std::uint16_t listenPort, std::vector<BackendEndpoint
       backends_(std::move(backends)),
       backendTimeoutMs_(backendTimeoutMs) {
     setNonBlocking(listenSock_.fd());
+}
+
+ReverseProxy::~ReverseProxy() {
+    stopWorkers();
 }
 
 int ReverseProxy::selectNextHealthyBackend() {
@@ -128,13 +167,31 @@ bool ReverseProxy::forwardToBackend(BackendEndpoint& backend, const std::string&
         if (!sendAll(bs.fd(), rawRequest, backendTimeoutMs_)) return false;
 
         std::array<char, 4096> buf{};
+        std::size_t headerEnd = std::string::npos;
+        bool hasContentLength = false;
+        std::size_t contentLength = 0;
+
         while (true) {
             pollfd pfd{bs.fd(), POLLIN, 0};
             const int ready = ::poll(&pfd, 1, backendTimeoutMs_);
             if (ready <= 0) break;
             const ssize_t n = ::recv(bs.fd(), buf.data(), buf.size(), 0);
             if (n > 0) {
+                if (rawResponse.size() + static_cast<std::size_t>(n) > kMaxProxyResponseBytes) {
+                    return false;
+                }
                 rawResponse.append(buf.data(), static_cast<std::size_t>(n));
+                if (headerEnd == std::string::npos) {
+                    headerEnd = rawResponse.find("\r\n\r\n");
+                    if (headerEnd != std::string::npos) {
+                        hasContentLength = extractResponseContentLength(rawResponse, headerEnd, contentLength);
+                    }
+                }
+                if (headerEnd != std::string::npos && hasContentLength) {
+                    if (rawResponse.size() >= headerEnd + 4 + contentLength) {
+                        break;
+                    }
+                }
             } else {
                 break;
             }
@@ -155,6 +212,15 @@ void ReverseProxy::handleClient(Socket clientSock, const std::string& clientIp) 
         if (::poll(&pfd, 1, backendTimeoutMs_) <= 0) return;
         const ssize_t n = ::recv(clientSock.fd(), buf.data(), buf.size(), 0);
         if (n <= 0) return;
+        if (inBuf.size() + static_cast<std::size_t>(n) > http::kMaxHeaderBytes + http::kMaxBodyBytes) {
+            http::HttpResponse err;
+            err.statusCode = 413;
+            err.statusText = "Payload Too Large";
+            err.headers["Connection"] = "close";
+            err.body = "Payload Too Large\n";
+            sendAll(clientSock.fd(), err.serialize(), backendTimeoutMs_);
+            return;
+        }
         inBuf.append(buf.data(), static_cast<std::size_t>(n));
         parsed = http::parseHttpRequest(inBuf);
         if (parsed.status != http::ParseStatus::Incomplete) break;
@@ -232,21 +298,60 @@ void ReverseProxy::handleClient(Socket clientSock, const std::string& clientIp) 
     sendAll(clientSock.fd(), err.serialize(), backendTimeoutMs_);
 }
 
-void ReverseProxy::run(const volatile bool& stopFlag) {
-    auto lastHealthCheck = std::chrono::steady_clock::now();
-    pollfd pfd{listenSock_.fd(), POLLIN, 0};
+void ReverseProxy::stopWorkers() {
+    shuttingDown_.store(true);
+    queueCv_.notify_all();
+    for (auto& w : workers_) {
+        if (w.joinable()) w.join();
+    }
+    workers_.clear();
+    if (healthThread_.joinable()) {
+        healthThread_.join();
+    }
+}
 
+void ReverseProxy::workerLoop() {
+    while (true) {
+        PendingClient task{Socket(-1), {}};
+        {
+            std::unique_lock<std::mutex> lock(queueMu_);
+            queueCv_.wait(lock, [this]() { return shuttingDown_.load() || !queue_.empty(); });
+            if (shuttingDown_.load() && queue_.empty()) return;
+            task = std::move(queue_.front());
+            queue_.pop_front();
+        }
+        if (task.sock.valid()) {
+            handleClient(std::move(task.sock), task.ip);
+        }
+    }
+}
+
+void ReverseProxy::healthLoop() {
+    auto lastCheck = std::chrono::steady_clock::now();
+    while (!shuttingDown_.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastCheck >= std::chrono::seconds(2)) {
+            checkBackendsHealth();
+            lastCheck = now;
+        }
+    }
+}
+
+void ReverseProxy::run(const volatile bool& stopFlag) {
+    shuttingDown_.store(false);
+    workers_.reserve(kWorkerThreads);
+    for (std::size_t i = 0; i < kWorkerThreads; ++i) {
+        workers_.emplace_back(&ReverseProxy::workerLoop, this);
+    }
+    healthThread_ = std::thread(&ReverseProxy::healthLoop, this);
+
+    pollfd pfd{listenSock_.fd(), POLLIN, 0};
     while (!stopFlag) {
         const int ready = ::poll(&pfd, 1, 200);
         if (ready < 0) {
             if (errno == EINTR) continue;
             break;
-        }
-
-        const auto now = std::chrono::steady_clock::now();
-        if (now - lastHealthCheck >= std::chrono::seconds(2)) {
-            checkBackendsHealth();
-            lastHealthCheck = now;
         }
 
         if (ready > 0 && (pfd.revents & POLLIN)) {
@@ -261,10 +366,29 @@ void ReverseProxy::run(const volatile bool& stopFlag) {
                 }
                 char ip[INET_ADDRSTRLEN]{};
                 inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
-                std::thread(&ReverseProxy::handleClient, this, Socket(cfd), std::string(ip)).detach();
+                Socket clientSock(cfd);
+                bool queued = false;
+                {
+                    std::lock_guard<std::mutex> lock(queueMu_);
+                    if (queue_.size() < kMaxQueuedConns) {
+                        queue_.push_back(PendingClient{std::move(clientSock), std::string(ip)});
+                        queued = true;
+                    }
+                }
+                if (queued) {
+                    queueCv_.notify_one();
+                } else {
+                    http::HttpResponse err;
+                    err.statusCode = 503;
+                    err.statusText = "Service Unavailable";
+                    err.headers["Connection"] = "close";
+                    err.body = "503 Service Unavailable\n";
+                    sendAll(clientSock.fd(), err.serialize(), 200);
+                }
             }
         }
     }
+    stopWorkers();
 }
 
 }  // namespace netlab::proxy

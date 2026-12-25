@@ -297,3 +297,86 @@ TEST(RftpProtocol, StopAndWaitAndGoBackNRecoverFromLossDupReorder) {
     EXPECT_EQ(gbn.bytesTransferred, data.size());
     EXPECT_GT(gbn.retransmissions, 0u);
 }
+
+#include "reverse_proxy.hpp"
+
+TEST(HttpParserHardening, RejectsConflictingTransferEncodingAndContentLength) {
+    const std::string raw =
+        "POST /api/echo HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Content-Length: 5\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n"
+        "hello";
+    const auto res = netlab::http::parseHttpRequest(raw);
+    EXPECT_EQ(res.status, netlab::http::ParseStatus::BadRequest);
+}
+
+TEST(HttpParserHardening, RejectsDuplicateConflictingContentLength) {
+    const std::string raw =
+        "POST /api/echo HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Content-Length: 5\r\n"
+        "Content-Length: 10\r\n\r\n"
+        "hello";
+    const auto res = netlab::http::parseHttpRequest(raw);
+    EXPECT_EQ(res.status, netlab::http::ParseStatus::BadRequest);
+}
+
+TEST(HttpParserHardening, PartialAndOversizedHeaders) {
+    const std::string partial = "GET / HTTP/1.1\r\nHost: localhost\r\n";
+    EXPECT_EQ(netlab::http::parseHttpRequest(partial).status, netlab::http::ParseStatus::Incomplete);
+
+    const std::string oversized(netlab::http::kMaxHeaderBytes + 16, 'A');
+    EXPECT_EQ(netlab::http::parseHttpRequest(oversized).status,
+              netlab::http::ParseStatus::PayloadTooLarge);
+}
+
+TEST(DnsPacketHardening, RejectsTruncatedAndLoopingPackets) {
+    std::vector<std::uint8_t> tiny{0x12, 0x34};
+    EXPECT_THROW(netlab::dns::parseDnsResponse(tiny, 0x1234), std::runtime_error);
+
+    // Compression pointer loop at offset 12 pointing to itself (0xC0 0x0C)
+    std::vector<std::uint8_t> loopPkt{
+        0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01
+    };
+    EXPECT_THROW(netlab::dns::parseDnsResponse(loopPkt, 0x1234), std::runtime_error);
+
+    // Out-of-bounds compression pointer
+    std::vector<std::uint8_t> oobPkt{
+        0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xC0, 0xFF, 0x00, 0x01, 0x00, 0x01
+    };
+    EXPECT_THROW(netlab::dns::parseDnsResponse(oobPkt, 0x1234), std::runtime_error);
+}
+
+TEST(RftpPacketHardening, RejectsInvalidTypeAndCorruptedChecksum) {
+    netlab::rftp::RftpPacket pkt;
+    pkt.type = netlab::rftp::PacketType::Data;
+    pkt.seq = 7;
+    pkt.payload = {'a', 'b', 'c'};
+    auto wire = netlab::rftp::serializePacket(pkt);
+
+    // Corrupt payload -> checksum mismatch
+    auto badCsum = wire;
+    badCsum.back() ^= 0xFF;
+    EXPECT_THROW(netlab::rftp::deserializePacket(badCsum), std::runtime_error);
+
+    // Invalid PacketType (0xFF)
+    auto badType = wire;
+    badType[0] = 0xFF;
+    EXPECT_THROW(netlab::rftp::deserializePacket(badType), std::runtime_error);
+}
+
+TEST(ReverseProxyUnit, RoundRobinAndAllUnhealthy) {
+    std::vector<netlab::proxy::BackendEndpoint> backends{
+        {"127.0.0.1", 9101, true, 0, 0},
+        {"127.0.0.1", 9102, false, 0, 0},
+        {"127.0.0.1", 9103, true, 0, 0},
+    };
+    netlab::proxy::ReverseProxy proxy(0, backends, 500, "127.0.0.1");
+    EXPECT_EQ(proxy.selectNextHealthyBackend(), 0);
+    EXPECT_EQ(proxy.selectNextHealthyBackend(), 2);
+    EXPECT_EQ(proxy.selectNextHealthyBackend(), 0);
+    EXPECT_NE(proxy.metricsJson().find("\"backends\":"), std::string::npos);
+}

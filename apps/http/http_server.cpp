@@ -16,6 +16,35 @@
 namespace netlab::http {
 namespace {
 
+constexpr std::size_t kMaxHttpClients = 256;
+constexpr std::uintmax_t kMaxStaticFileBytes = 4 * 1024 * 1024;
+constexpr auto kIdleTimeout = std::chrono::seconds(10);
+
+std::string jsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[7];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
 HttpResponse makeTextResponse(int code, const std::string& contentType, const std::string& body) {
     HttpResponse resp;
     resp.statusCode = code;
@@ -55,7 +84,7 @@ HttpResponse HttpServer::routeRequest(const HttpRequest& req) const {
     }
     if (cleanTarget == "/api/echo" && req.method == "POST") {
         return makeTextResponse(200, "application/json; charset=utf-8",
-                                R"({"echo":")" + req.body + R"("})");
+                                R"({"echo":")" + jsonEscape(req.body) + R"("})");
     }
     if (req.method == "POST") {
         return makeTextResponse(404, "text/plain; charset=utf-8", "Not Found\n");
@@ -72,6 +101,10 @@ HttpResponse HttpServer::routeRequest(const HttpRequest& req) const {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(candidate, ec)) {
         return makeTextResponse(404, "text/plain; charset=utf-8", "Not Found\n");
+    }
+    const auto fsize = std::filesystem::file_size(candidate, ec);
+    if (ec || fsize > kMaxStaticFileBytes) {
+        return makeTextResponse(413, "text/plain; charset=utf-8", "Payload Too Large\n");
     }
 
     std::ifstream file(candidate, std::ios::binary);
@@ -94,7 +127,15 @@ void HttpServer::acceptClients() {
             log(LogLevel::Warn, std::string("accept4 failed: ") + std::strerror(errno));
             break;
         }
-        clients_.emplace(cfd, ClientConn{Socket(cfd), {}, {}, false});
+        if (clients_.size() >= kMaxHttpClients) {
+            Socket tmp(cfd);
+            HttpResponse err = makeTextResponse(503, "text/plain; charset=utf-8", "Service Unavailable\n");
+            err.headers["Connection"] = "close";
+            const std::string raw = err.serialize();
+            ::send(tmp.fd(), raw.data(), raw.size(), MSG_NOSIGNAL);
+            continue;
+        }
+        clients_.emplace(cfd, ClientConn{Socket(cfd), {}, {}, false, std::chrono::steady_clock::now()});
     }
 }
 
@@ -106,6 +147,7 @@ void HttpServer::handleRead(int fd) {
     while (true) {
         const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
         if (n > 0) {
+            it->second.lastActivity = std::chrono::steady_clock::now();
             it->second.inBuf.append(buf.data(), static_cast<std::size_t>(n));
             if (it->second.inBuf.size() > kMaxHeaderBytes + kMaxBodyBytes) {
                 HttpResponse err = makeTextResponse(413, "text/plain; charset=utf-8", "Payload Too Large\n");
@@ -163,6 +205,7 @@ void HttpServer::handleWrite(int fd) {
     while (!it->second.outBuf.empty()) {
         const ssize_t n = ::send(fd, it->second.outBuf.data(), it->second.outBuf.size(), MSG_NOSIGNAL);
         if (n > 0) {
+            it->second.lastActivity = std::chrono::steady_clock::now();
             it->second.outBuf.erase(0, static_cast<std::size_t>(n));
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -190,6 +233,15 @@ void HttpServer::run(const volatile bool& stopFlag) {
         if (ready < 0) {
             if (errno == EINTR) continue;
             throw std::runtime_error("poll failed: " + std::string(std::strerror(errno)));
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = clients_.begin(); it != clients_.end();) {
+            if (now - it->second.lastActivity > kIdleTimeout) {
+                it = clients_.erase(it);
+            } else {
+                ++it;
+            }
         }
         if (ready == 0) continue;
 

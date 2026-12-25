@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""TCP vs UDP latency, throughput, and packet-loss benchmark for NetLab."""
+"""TCP vs UDP latency, throughput, and packet-loss benchmark for NetLab.
+
+Note: bench_udp_echo measures the C++ netlab-udp-echo-server subprocess, while
+bench_tcp_echo measures a minimal in-process Python TCP echo server for
+baseline loopback comparison. Both run with explicit warmup before timing.
+"""
 
 import argparse
 import os

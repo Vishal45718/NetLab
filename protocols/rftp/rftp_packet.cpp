@@ -76,7 +76,12 @@ RftpPacket deserializePacket(const std::vector<std::uint8_t>& wire) {
         throw std::runtime_error("RFTP packet smaller than 11-byte header");
     }
     RftpPacket pkt;
-    pkt.type = static_cast<PacketType>(wire[0]);
+    const std::uint8_t rawType = wire[0];
+    if (rawType < static_cast<std::uint8_t>(PacketType::Data) ||
+        rawType > static_cast<std::uint8_t>(PacketType::FinAck)) {
+        throw std::runtime_error("RFTP invalid packet type");
+    }
+    pkt.type = static_cast<PacketType>(rawType);
     pkt.seq = readU32(wire, 1);
     pkt.length = readU16(wire, 5);
     pkt.checksum = readU32(wire, 7);

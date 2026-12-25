@@ -4,6 +4,7 @@
 #include "http_types.hpp"
 #include "netlab/socket.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -27,6 +28,7 @@ private:
         std::string inBuf;
         std::string outBuf;
         bool closeAfterWrite = false;
+        std::chrono::steady_clock::time_point lastActivity = std::chrono::steady_clock::now();
     };
 
     Socket listenSock_;
