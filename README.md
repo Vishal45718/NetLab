@@ -40,3 +40,12 @@ Documentation: [setup](docs/setup.md) · [architecture](docs/architecture.md) ·
 
 ## Phase 6: Reliable File Transfer Protocol (RFTP)
 - Explicit wire-format serialization, Stop-and-Wait, Go-Back-N sliding window, deterministic loss/duplication/reordering simulation, AIMD congestion control, and FNV-1a integrity verification (`protocols/rftp/`).
+
+## Phase 7: HTTP Reverse Proxy & Load Balancer
+- **Start 3 backends + proxy:**
+  - `./build/netlab-http-server 9101 apps/http/www &`
+  - `./build/netlab-http-server 9102 apps/http/www &`
+  - `./build/netlab-http-server 9103 apps/http/www &`
+  - `./build/netlab-reverse-proxy 8080 127.0.0.1:9101 127.0.0.1:9102 127.0.0.1:9103`
+- **Metrics:** `curl http://127.0.0.1:8080/proxy/metrics`
+- **Benchmark:** `python3 benchmarks/proxy_bench.py --bin-dir build --count 150 --workers 8`

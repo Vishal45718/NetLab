@@ -150,3 +150,17 @@ hello-http
 - **Stop-and-Wait:** Sends 1 packet, waits for `ACK(seq)`, retransmits on loss.
 - **Go-Back-N Sliding Window + AIMD:** Sends up to `cwnd` packets; receiver accepts only in-order `expectedSeq`. On loss/reordering, sender retransmits from `base` and halves `cwnd` (Multiplicative Decrease); on full-window ACK, `cwnd += 1` (Additive Increase).
 - **Educational vs Production TCP:** Unlike production TCP, RFTP uses packet-level sequence numbers (instead of byte-stream offsets), fixed-step AIMD without slow-start/fast-recovery, and an explicit 32-bit FNV-1a checksum.
+
+## Phase 7: HTTP Reverse Proxy & Load Balancer
+
+### Architecture
+```
+  Clients ──► ReverseProxy (0.0.0.0:8080)
+                 ├── Round-Robin Scheduler (selectNextHealthyBackend)
+                 ├── Periodic Health Checker (GET /api/health every 2s)
+                 ├── /proxy/metrics (JSON)
+                 └── Backends:
+                       ├── 127.0.0.1:9101 (netlab-http-server)
+                       ├── 127.0.0.1:9102 (netlab-http-server)
+                       └── 127.0.0.1:9103 (netlab-http-server)
+```

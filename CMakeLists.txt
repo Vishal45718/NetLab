@@ -40,6 +40,10 @@ add_library(netlab_rftp protocols/rftp/rftp_packet.cpp protocols/rftp/rftp_trans
 target_include_directories(netlab_rftp PUBLIC protocols/rftp)
 target_link_libraries(netlab_rftp PUBLIC netlab_core)
 
+add_library(netlab_proxy apps/proxy/reverse_proxy.cpp)
+target_include_directories(netlab_proxy PUBLIC apps/proxy)
+target_link_libraries(netlab_proxy PUBLIC netlab_http)
+
 add_executable(netlab-chat-server apps/tcp/server_main.cpp)
 target_link_libraries(netlab-chat-server PRIVATE netlab_chat)
 add_executable(netlab-chat-client apps/tcp/client_main.cpp)
@@ -64,6 +68,9 @@ target_link_libraries(netlab-dns PRIVATE netlab_dns)
 add_executable(netlab apps/diag/netlab_main.cpp)
 target_link_libraries(netlab PRIVATE netlab_diag)
 
+add_executable(netlab-reverse-proxy apps/proxy/reverse_proxy_main.cpp)
+target_link_libraries(netlab-reverse-proxy PRIVATE netlab_proxy)
+
 include(CTest)
 if(BUILD_TESTING)
   find_package(GTest)
@@ -87,6 +94,10 @@ if(BUILD_TESTING)
     add_test(NAME integration_http COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_SOURCE_DIR}/tests/integration/test_http.py -v)
     set_tests_properties(integration_http PROPERTIES TIMEOUT 60 ENVIRONMENT
+      "NETLAB_BIN=${CMAKE_BINARY_DIR}")
+    add_test(NAME integration_proxy COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_SOURCE_DIR}/tests/integration/test_proxy.py -v)
+    set_tests_properties(integration_proxy PROPERTIES TIMEOUT 60 ENVIRONMENT
       "NETLAB_BIN=${CMAKE_BINARY_DIR}")
   endif()
 endif()
